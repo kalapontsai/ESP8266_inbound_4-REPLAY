@@ -1,0 +1,13 @@
+# 機密憑證檔案
+wifi_credentials.h
+
+# 編譯暫存檔
+.pio/
+build/
+*.bin
+*.elf
+*.hex
+
+# 系統檔案
+.DS_Store
+Thumbs.db
