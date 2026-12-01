@@ -7,14 +7,20 @@
  *    - 開機優先以 STA 模式嘗試連接 wifi_credentials.h 設定的 WiFi。
  *    - 若連線未成功，自動開啟 AP 模式 (預設 IP: 192.168.4.1)，
  *      並提供 Web 頁面供使用者掃描並輸入新的 SSID 與密碼 (存入 EEPROM)。
- * 2. 4 路 Relay (GPIO 5, 4, 12, 13):
- *    - 設定為 OUTPUT，預設低電位 (LOW / OFF)。
- *    - 提供 Web 控制介面與 RESTful API (/relay?ch=1&state=1)。
- * 3. Home Assistant 整合 (MQTT Discovery):
- *    - 支援 MQTT 自動探索 (Home Assistant MQTT Discovery)，連上後會自動在 Home Assistant 產生 4 個 Switch 實體。
- *    - 亦可透過原生 HTTP RESTful API 或 Webhook / HA REST Switch 接入。
- * 4. Serial Debug 資訊:
- *    - 輸出 WiFi 狀態變化、IP 位址、GPIO 電位變更、MQTT 連線狀態等。
+ * 2. 4 路 Relay Button 寸動模式 (GPIO 5, 4, 12, 13):
+ *    - 低電位觸發繼電器：開機預設 HIGH (高電位-未吸磁)。
+ *    - 點擊觸發後輸出 LOW 脈衝保持 1 秒 (1000 ms)，時間到自動回復 HIGH (未吸磁)。
+ *    - 提供 Web 控制介面與 RESTful API (/relay?ch=1)。
+ * 3. 鐵捲門電機保護機制 (GPIO 5 / GPIO 12 互斥):
+ *    - GPIO 5 (Relay 1): 上升 (開啟)
+ *    - GPIO 12 (Relay 3): 下降 (關閉)
+ *    - GPIO 5 與 GPIO 12 為互斥狀態：其中一個動作發送後 10 秒內，
+ *      另一個開關自動鎖定 (disable) 不可觸發，避免電機馬達受損。
+ * 4. Home Assistant 整合 (MQTT Discovery):
+ *    - 支援 MQTT 自動探索，自動在 Home Assistant 產生 4 個 Button 實體，
+ *      並透過 availability 主題即時反映互斥鎖定 (無法使用/鎖定) 狀態。
+ * 5. Serial Debug 資訊:
+ *    - 輸出 WiFi 狀態變化、IP 位址、GPIO 脈衝與鎖定狀態、MQTT 連線狀態等。
  */
 
 #include <ESP8266WiFi.h>
@@ -24,12 +30,33 @@
 
 #include "wifi_credentials.h"
 
+// =======================================================
+// [使用者設定] 繼電器電位與時序參數
+// =======================================================
+const int DEFAULT_RELAY_LEVEL = HIGH;               // 開機與待機預設高電位 (未吸磁)
+const int RELAY_ACTIVE_LEVEL = LOW;                 // 按鈕觸發脈衝電位 (吸磁)
+const unsigned long RELAY_PULSE_DURATION_MS = 1000; // 脈衝保持時間: 1 秒
+const unsigned long INTERLOCK_LOCK_MS = 10000;      // 鐵捲門互斥鎖定時間: 10 秒
+
 // ===========================
 // 硬體腳位定義 (4 路 Relay)
 // ===========================
 const int RELAY_PINS[4] = {5, 4, 12, 13};
-const char* RELAY_NAMES[4] = {"Relay 1 (GPIO 5)", "Relay 2 (GPIO 4)", "Relay 3 (GPIO 12)", "Relay 4 (GPIO 13)"};
-int relayStates[4] = {HIGH, HIGH, HIGH, HIGH}; // 預設皆為高電位 (HIGH)
+const char* RELAY_NAMES[4] = {
+  "Relay 1 (GPIO 5 - 上升/開啟)",
+  "Relay 2 (GPIO 4)",
+  "Relay 3 (GPIO 12 - 下降/關閉)",
+  "Relay 4 (GPIO 13)"
+};
+const char* RELAY_ROLES[4] = {"SHUTTER_UP", "GENERAL", "SHUTTER_DOWN", "GENERAL"};
+const int SHUTTER_UP_CH = 0;   // GPIO 5 (上升/開啟)
+const int SHUTTER_DOWN_CH = 2; // GPIO 12 (下降/關閉)
+
+int relayStates[4] = {DEFAULT_RELAY_LEVEL, DEFAULT_RELAY_LEVEL, DEFAULT_RELAY_LEVEL, DEFAULT_RELAY_LEVEL};
+bool relayPulsing[4] = {false, false, false, false};
+unsigned long relayPulseStartMs[4] = {0, 0, 0, 0};
+bool relayLocked[4] = {false, false, false, false};
+unsigned long relayLockStartMs[4] = {0, 0, 0, 0};
 
 // ===========================
 // EEPROM 儲存自訂 WiFi 結構
@@ -76,13 +103,19 @@ unsigned long lastMqttRetryMs = 0;
 // ===========================
 // 函式宣告
 // ===========================
-void setRelayState(int channelIndex, int state, const char* source = "LOCAL");
+int getInterlockPartner(int ch);
+unsigned long getRemainingPulseMs(int ch);
+unsigned long getRemainingLockMs(int ch);
+bool isChannelLocked(int ch);
+bool triggerRelayButton(int ch, const char* source = "LOCAL", String* rejectReason = nullptr);
+void updateRelays();
+void publishRelayStateMqtt(int ch);
+void publishRelayAvailabilityMqtt(int ch, bool available);
 void printSerialStatus();
 void handleRoot();
 void handleSaveConfig();
 void handleRelayControl();
 void handleStatusJson();
-void handleScanWifi();
 void setupWiFi();
 void keepWiFiConnected();
 void setupMqtt();
@@ -114,26 +147,139 @@ void saveConfigToEEPROM(const String& newSsid, const String& newPass) {
 }
 
 // ===========================
-// GPIO 控制與 Debug 輸出
+// GPIO Button 脈衝與鐵捲門互斥保護
 // ===========================
-void setRelayState(int ch, int state, const char* source) {
-  if (ch < 0 || ch >= 4) return;
-  int oldState = relayStates[ch];
-  relayStates[ch] = (state == HIGH) ? HIGH : LOW;
-  digitalWrite(RELAY_PINS[ch], relayStates[ch]);
+int getInterlockPartner(int ch) {
+  if (ch == SHUTTER_UP_CH) return SHUTTER_DOWN_CH;
+  if (ch == SHUTTER_DOWN_CH) return SHUTTER_UP_CH;
+  return -1;
+}
 
-  Serial.printf("[GPIO] %s: Changed from %s to %s (Triggered by %s)\n",
-                RELAY_NAMES[ch],
-                oldState == HIGH ? "HIGH" : "LOW",
-                relayStates[ch] == HIGH ? "HIGH" : "LOW",
-                source);
+unsigned long getRemainingPulseMs(int ch) {
+  if (ch < 0 || ch >= 4 || !relayPulsing[ch]) return 0;
+  unsigned long elapsed = millis() - relayPulseStartMs[ch];
+  if (elapsed >= RELAY_PULSE_DURATION_MS) return 0;
+  return RELAY_PULSE_DURATION_MS - elapsed;
+}
 
-  // 若 MQTT 連線中，發布狀態回報給 Home Assistant
-  if (mqttClient.connected()) {
-    char stateTopic[64];
-    snprintf(stateTopic, sizeof(stateTopic), "homeassistant/switch/%s/relay%d/state", chipId.c_str(), ch + 1);
-    mqttClient.publish(stateTopic, relayStates[ch] == HIGH ? "ON" : "OFF", true);
+unsigned long getRemainingLockMs(int ch) {
+  if (ch < 0 || ch >= 4 || !relayLocked[ch]) return 0;
+  unsigned long elapsed = millis() - relayLockStartMs[ch];
+  if (elapsed >= INTERLOCK_LOCK_MS) return 0;
+  return INTERLOCK_LOCK_MS - elapsed;
+}
+
+bool isChannelLocked(int ch) {
+  if (ch < 0 || ch >= 4) return true;
+  if (relayLocked[ch] && (millis() - relayLockStartMs[ch] < INTERLOCK_LOCK_MS)) {
+    return true;
   }
+  int partner = getInterlockPartner(ch);
+  if (partner != -1 && (relayPulsing[partner] || relayStates[partner] == RELAY_ACTIVE_LEVEL)) {
+    return true;
+  }
+  return false;
+}
+
+void publishRelayStateMqtt(int ch) {
+  if (ch < 0 || ch >= 4 || !mqttClient.connected()) return;
+  char stateTopic[64];
+  snprintf(stateTopic, sizeof(stateTopic), "homeassistant/button/%s/relay%d/state", chipId.c_str(), ch + 1);
+  mqttClient.publish(stateTopic, relayStates[ch] == RELAY_ACTIVE_LEVEL ? "ACTIVE" : "IDLE", true);
+}
+
+void publishRelayAvailabilityMqtt(int ch, bool available) {
+  if (ch < 0 || ch >= 4 || !mqttClient.connected()) return;
+  char availTopic[64];
+  snprintf(availTopic, sizeof(availTopic), "homeassistant/button/%s/relay%d/availability", chipId.c_str(), ch + 1);
+  mqttClient.publish(availTopic, available ? "online" : "offline", true);
+}
+
+void updateRelays() {
+  unsigned long now = millis();
+  for (int i = 0; i < 4; i++) {
+    // 1. 檢查 1 秒脈衝是否到期，自動回復高電位 (未吸磁)
+    if (relayPulsing[i] && (now - relayPulseStartMs[i] >= RELAY_PULSE_DURATION_MS)) {
+      relayPulsing[i] = false;
+      relayStates[i] = DEFAULT_RELAY_LEVEL;
+      digitalWrite(RELAY_PINS[i], DEFAULT_RELAY_LEVEL);
+      Serial.printf("[GPIO] %s: 1s pulse finished -> Returned to HIGH (未吸磁)\n", RELAY_NAMES[i]);
+      publishRelayStateMqtt(i);
+    }
+
+    // 2. 檢查 10 秒互斥鎖定是否到期，解除鎖定
+    if (relayLocked[i] && (now - relayLockStartMs[i] >= INTERLOCK_LOCK_MS)) {
+      relayLocked[i] = false;
+      Serial.printf("[INTERLOCK] %s: 10s protection elapsed -> UNLOCKED (enabled)\n", RELAY_NAMES[i]);
+      publishRelayAvailabilityMqtt(i, true);
+    }
+  }
+}
+
+bool triggerRelayButton(int ch, const char* source, String* rejectReason) {
+  updateRelays();
+
+  if (ch < 0 || ch >= 4) {
+    if (rejectReason) *rejectReason = "無效的繼電器通道";
+    return false;
+  }
+
+  // 1. 檢查鐵捲門互斥鎖定 (GPIO 5 / GPIO 12)
+  if (isChannelLocked(ch)) {
+    unsigned long remMs = getRemainingLockMs(ch);
+    unsigned long remSec = (remMs + 999) / 1000;
+    if (remSec == 0) remSec = 1;
+    Serial.printf("[INTERLOCK] %s trigger REJECTED (Source: %s) - Locked for %lu ms (%lus remaining)\n",
+                  RELAY_NAMES[ch], source, remMs, remSec);
+    if (rejectReason) {
+      *rejectReason = String(RELAY_NAMES[ch]) + " 互斥保護鎖定中，請等待 " + String(remSec) + " 秒後再試";
+    }
+    return false;
+  }
+
+  // 2. 若該通道正在 1 秒脈衝期間，忽略重複觸發
+  if (relayPulsing[ch]) {
+    unsigned long remMs = getRemainingPulseMs(ch);
+    Serial.printf("[GPIO] %s trigger IGNORED (Source: %s) - Already pulsing (%lu ms left)\n",
+                  RELAY_NAMES[ch], source, remMs);
+    if (rejectReason) {
+      *rejectReason = String(RELAY_NAMES[ch]) + " 正在執行 1 秒脈衝動作中";
+    }
+    return false;
+  }
+
+  // 3. 二次硬體安全確認：禁止互斥雙通道同時吸磁
+  int partner = getInterlockPartner(ch);
+  if (partner != -1 && relayStates[partner] == RELAY_ACTIVE_LEVEL) {
+    Serial.printf("[SAFETY] Aborted %s trigger: partner %s is still LOW!\n",
+                  RELAY_NAMES[ch], RELAY_NAMES[partner]);
+    if (rejectReason) {
+      *rejectReason = "安全保護：互斥通道仍處於吸磁狀態";
+    }
+    return false;
+  }
+
+  // 4. 啟動 1 秒 LOW 脈衝 (吸磁)
+  unsigned long now = millis();
+  relayStates[ch] = RELAY_ACTIVE_LEVEL;
+  digitalWrite(RELAY_PINS[ch], RELAY_ACTIVE_LEVEL);
+  relayPulsing[ch] = true;
+  relayPulseStartMs[ch] = now;
+
+  Serial.printf("[GPIO] %s: Button PRESSED -> LOW (吸磁) for %lu ms (Triggered by %s)\n",
+                RELAY_NAMES[ch], RELAY_PULSE_DURATION_MS, source);
+  publishRelayStateMqtt(ch);
+
+  // 5. 若為鐵捲門上升/下降 (GPIO 5 / 12)，鎖定另一方 10 秒
+  if (partner != -1) {
+    relayLocked[partner] = true;
+    relayLockStartMs[partner] = now;
+    Serial.printf("[INTERLOCK] %s LOCKED (disabled) for %lu ms due to %s\n",
+                  RELAY_NAMES[partner], INTERLOCK_LOCK_MS, RELAY_NAMES[ch]);
+    publishRelayAvailabilityMqtt(partner, false);
+  }
+
+  return true;
 }
 
 // ===========================
@@ -142,34 +288,117 @@ void setRelayState(int ch, int state, const char* source) {
 const char PAGE_HEADER[] PROGMEM =
     "<!DOCTYPE html><html lang='zh-Hant'><head><meta charset='utf-8'>"
     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-    "<title>ESP8266 Relay 控制中心</title>"
+    "<title>ESP8266 鐵捲門 / Button 繼電器控制</title>"
     "<style>"
     "*{box-sizing:border-box}body{margin:0;font-family:ui-sans-serif,system-ui,sans-serif;background:#0f172a;color:#e2e8f0;padding:1.5rem}"
-    ".wrap{max-width:32rem;margin:0 auto}h1{font-size:1.4rem;text-align:center;margin-bottom:1rem;color:#38bdf8}"
+    ".wrap{max-width:34rem;margin:0 auto}h1{font-size:1.35rem;text-align:center;margin-bottom:1rem;color:#38bdf8}"
     ".card{background:#1e293b;border-radius:.75rem;padding:1.25rem;margin-bottom:1.25rem;border:1px solid #334155;box-shadow:0 4px 6px -1px rgba(0,0,0,0.3)}"
-    ".card h2{font-size:1.1rem;margin-top:0;color:#94a3b8;border-bottom:1px solid #334155;padding-bottom:.5rem}"
-    ".grid{display:grid;grid-template-columns:1fr 1fr;gap:.75rem}"
-    ".btn{display:flex;align-items:center;justify-content:center;padding:.75rem;border-radius:.5rem;font-weight:600;font-size:.9rem;text-decoration:none;border:none;cursor:pointer;transition:0.2s}"
-    ".btn-on{background:#22c55e;color:#052e16}.btn-off{background:#475569;color:#e2e8f0}.btn-primary{background:#0284c7;color:#fff;width:100%}"
+    ".card h2{font-size:1.05rem;margin-top:0;color:#94a3b8;border-bottom:1px solid #334155;padding-bottom:.5rem}"
+    ".notice{background:#172554;border:1px solid #1d4ed8;color:#bfdbfe;border-radius:.5rem;padding:.65rem .85rem;font-size:.8rem;margin-bottom:1rem;line-height:1.4}"
+    ".msg{display:none;border-radius:.5rem;padding:.6rem .85rem;font-size:.82rem;margin-bottom:.85rem}"
+    ".msg-ok{display:block;background:#052e16;border:1px solid #16a34a;color:#86efac}"
+    ".msg-err{display:block;background:#450a0a;border:1px solid #dc2626;color:#fca5a5}"
+    ".grid{display:grid;grid-template-columns:1fr 1fr;gap:.85rem}"
+    ".tile{background:#0f172a;border:1px solid #334155;border-radius:.6rem;padding:.75rem}"
+    ".rname{font-size:.8rem;color:#cbd5e1;font-weight:600;margin-bottom:.25rem}"
+    ".rstat{font-size:.75rem;color:#94a3b8;font-family:monospace;margin-bottom:.55rem;min-height:1.1rem}"
+    ".btn{display:flex;align-items:center;justify-content:center;width:100%;padding:.75rem;border-radius:.5rem;font-weight:600;font-size:.9rem;text-decoration:none;border:none;cursor:pointer;transition:0.15s}"
+    ".btn-ready{background:#0284c7;color:#fff}.btn-ready:hover{background:#0369a1}"
+    ".btn-active{background:#22c55e;color:#052e16;cursor:wait}"
+    ".btn-locked{background:#334155;color:#94a3b8;cursor:not-allowed;opacity:0.65}"
+    ".btn-primary{background:#0284c7;color:#fff;width:100%}"
     ".row{display:flex;justify-content:space-between;padding:.35rem 0;font-size:.85rem;border-bottom:1px solid #283548}.row:last-child{border:none}"
     ".label{color:#94a3b8}.val{font-family:monospace;color:#f8fafc}"
     "input,select{width:100%;padding:.6rem;border-radius:.375rem;border:1px solid #475569;background:#0f172a;color:#fff;margin-top:.4rem;margin-bottom:.8rem}"
-    "</style></head><body><div class='wrap'><h1>ESP8266 4路繼電器控制</h1>";
+    "</style></head><body><div class='wrap'><h1>ESP8266 4路繼電器控制 (Button 模式)</h1>";
+
+const char PAGE_SCRIPT[] PROGMEM =
+    "<script>"
+    "const labels=['上升 (開啟)','觸發 (1s)','下降 (關閉)','觸發 (1s)'];"
+    "function showMsg(txt,ok){"
+      "const m=document.getElementById('msg');"
+      "m.textContent=txt;m.className='msg '+(ok?'msg-ok':'msg-err');"
+    "}"
+    "async function triggerRelay(ch){"
+      "try{"
+        "const r=await fetch('/relay?ch='+ch+'&ajax=1');"
+        "const d=await r.json();"
+        "showMsg(d.message||(d.ok?'已觸發':'操作被拒絕'),d.ok);"
+      "}catch(e){showMsg('連線失敗，請檢查裝置狀態',false);}"
+      "refreshStatus();"
+    "}"
+    "async function refreshStatus(){"
+      "try{"
+        "const r=await fetch('/status');"
+        "if(!r.ok)return;"
+        "const d=await r.json();"
+        "d.relays.forEach((rel,idx)=>{"
+          "const btn=document.getElementById('btn-'+rel.channel);"
+          "const st=document.getElementById('st-'+rel.channel);"
+          "if(!btn||!st)return;"
+          "if(rel.pulsing){"
+            "st.textContent='電位: LOW (吸磁中 '+(rel.pulse_remaining_ms/1000).toFixed(1)+'s)';"
+            "st.style.color='#4ade80';"
+            "btn.disabled=true;btn.className='btn btn-active';btn.textContent='動作中 (LOW 1s)';"
+          "}else if(rel.locked){"
+            "const sec=Math.ceil(rel.lock_remaining_ms/1000);"
+            "st.textContent='電位: HIGH | 互斥鎖定剩 '+sec+'s';"
+            "st.style.color='#f87171';"
+            "btn.disabled=true;btn.className='btn btn-locked';btn.textContent='已鎖定 ('+sec+'s)';"
+          "}else{"
+            "st.textContent='電位: HIGH (未吸磁)';"
+            "st.style.color='#94a3b8';"
+            "btn.disabled=false;btn.className='btn btn-ready';btn.textContent=labels[idx];"
+          "}"
+        "});"
+      "}catch(e){}"
+    "}"
+    "setInterval(refreshStatus,300);"
+    "</script></body></html>";
 
 void handleRoot() {
+  updateRelays();
+
   String html;
-  html.reserve(3072);
+  html.reserve(5120);
   html = FPSTR(PAGE_HEADER);
 
-  // 1. 繼電器開關卡片
-  html += "<div class='card'><h2>繼電器控制 (GPIO 5, 4, 12, 13)</h2>";
+  // 1. 繼電器 Button 控制卡片
+  html += "<div class='card'><h2>繼電器 Button 控制 (脈衝 1s / 自動回復 HIGH)</h2>";
+  html += "<div class='notice'>鐵捲門電機保護：<b>GPIO 5 (上升)</b> 與 <b>GPIO 12 (下降)</b> 為互斥狀態，"
+          "任一方發送動作後 <b>10 秒內</b>，另一方自動鎖定不可觸發。</div>";
+  html += "<div id='msg' class='msg'></div>";
   html += "<div class='grid'>";
+
+  const char* btnLabels[4] = {"上升 (開啟)", "觸發 (1s)", "下降 (關閉)", "觸發 (1s)"};
   for (int i = 0; i < 4; i++) {
-    bool isOn = (relayStates[i] == HIGH);
-    html += "<div><div style='font-size:0.8rem;color:#94a3b8;margin-bottom:0.25rem;'>" + String(RELAY_NAMES[i]) + "</div>";
-    html += "<a href='/relay?ch=" + String(i + 1) + "&state=" + (isOn ? "0" : "1") + "' class='btn " + (isOn ? "btn-on" : "btn-off") + "'>";
-    html += isOn ? "開啟 (ON)" : "關閉 (OFF)";
-    html += "</a></div>";
+    bool pulsing = relayPulsing[i];
+    bool locked = !pulsing && isChannelLocked(i);
+    unsigned long remSec = (getRemainingLockMs(i) + 999) / 1000;
+    if (locked && remSec == 0) remSec = 1;
+
+    html += "<div class='tile'>";
+    html += "<div class='rname'>" + String(RELAY_NAMES[i]) + "</div>";
+    html += "<div class='rstat' id='st-" + String(i + 1) + "' style='color:" +
+            String(pulsing ? "#4ade80" : (locked ? "#f87171" : "#94a3b8")) + "'>";
+    if (pulsing) {
+      html += "電位: LOW (吸磁中)";
+    } else if (locked) {
+      html += "電位: HIGH | 互斥鎖定剩 " + String(remSec) + "s";
+    } else {
+      html += "電位: HIGH (未吸磁)";
+    }
+    html += "</div>";
+
+    html += "<button type='button' id='btn-" + String(i + 1) + "' onclick='triggerRelay(" + String(i + 1) + ")' class='btn ";
+    if (pulsing) {
+      html += "btn-active' disabled>動作中 (LOW 1s)";
+    } else if (locked) {
+      html += "btn-locked' disabled>已鎖定 (" + String(remSec) + "s)";
+    } else {
+      html += "btn-ready'>" + String(btnLabels[i]);
+    }
+    html += "</button></div>";
   }
   html += "</div></div>";
 
@@ -187,6 +416,8 @@ void handleRoot() {
     html += "<div class='row'><span class='label'>AP IP</span><span class='val'>" + WiFi.softAPIP().toString() + "</span></div>";
   }
   html += "<div class='row'><span class='label'>Home Assistant (MQTT)</span><span class='val' style='color:" + String(mqttClient.connected() ? "#4ade80" : "#fbbf24") + "'>" + (mqttClient.connected() ? "已連線" : "未連線/重試中") + "</span></div>";
+  html += "<div class='row'><span class='label'>開機預設電位</span><span class='val'>" + String(DEFAULT_RELAY_LEVEL == HIGH ? "HIGH (未吸磁)" : "LOW") + "</span></div>";
+  html += "<div class='row'><span class='label'>脈衝 / 互斥鎖定</span><span class='val'>1s 脈衝 / 10s 互斥</span></div>";
   html += "<div class='row'><span class='label'>Chip ID</span><span class='val'>" + chipId + "</span></div>";
   html += "</div>";
 
@@ -202,7 +433,8 @@ void handleRoot() {
   html += "<p style='font-size:0.75rem;color:#64748b;margin-top:0.5rem;'>* 儲存後將存入 EEPROM，並自動嘗試重連至此熱點。</p>";
   html += "</div>";
 
-  html += "</div></body></html>";
+  html += "</div>";
+  html += FPSTR(PAGE_SCRIPT);
   server.send(200, "text/html; charset=utf-8", html);
 }
 
@@ -230,31 +462,102 @@ void handleSaveConfig() {
 }
 
 void handleRelayControl() {
-  if (server.hasArg("ch") && server.hasArg("state")) {
-    int ch = server.arg("ch").toInt() - 1;
-    int state = server.arg("state").toInt();
-    if (ch >= 0 && ch < 4) {
-      setRelayState(ch, (state == 1) ? HIGH : LOW, "WEB_HTTP");
-      server.sendHeader("Location", "/");
-      server.send(303);
+  bool isAjax = server.hasArg("ajax") || server.arg("format") == "json";
+
+  if (!server.hasArg("ch")) {
+    if (isAjax) {
+      server.send(400, "application/json; charset=utf-8", "{\"ok\":false,\"message\":\"Missing ch parameter\"}");
+    } else {
+      server.send(400, "text/plain; charset=utf-8", "Missing ch parameter (1-4)");
+    }
+    return;
+  }
+
+  int ch = server.arg("ch").toInt() - 1;
+  if (ch < 0 || ch >= 4) {
+    if (isAjax) {
+      server.send(400, "application/json; charset=utf-8", "{\"ok\":false,\"message\":\"Invalid channel (1-4)\"}");
+    } else {
+      server.send(400, "text/plain; charset=utf-8", "Invalid channel (1-4)");
+    }
+    return;
+  }
+
+  if (server.hasArg("state")) {
+    String st = server.arg("state");
+    if (st == "0" || st.equalsIgnoreCase("OFF")) {
+      const char* msg = "Button mode auto-returns to HIGH after 1s; state=0 is ignored";
+      if (isAjax) {
+        server.send(400, "application/json; charset=utf-8", String("{\"ok\":false,\"message\":\"") + msg + "\"}");
+      } else {
+        server.send(400, "text/plain; charset=utf-8", msg);
+      }
       return;
     }
   }
-  server.send(400, "text/plain", "Invalid ch or state");
+
+  String rejectReason;
+  bool ok = triggerRelayButton(ch, "WEB_HTTP", &rejectReason);
+
+  if (ok) {
+    if (isAjax) {
+      String json = "{\"ok\":true,\"channel\":" + String(ch + 1) +
+                    ",\"pulse_ms\":" + String(RELAY_PULSE_DURATION_MS) +
+                    ",\"message\":\"" + String(RELAY_NAMES[ch]) + " 已觸發 1 秒脈衝\"}";
+      server.send(200, "application/json; charset=utf-8", json);
+    } else {
+      server.sendHeader("Location", "/");
+      server.send(303);
+    }
+    return;
+  }
+
+  bool locked = isChannelLocked(ch);
+  unsigned long remMs = getRemainingLockMs(ch);
+  if (isAjax) {
+    String json = "{\"ok\":false,\"channel\":" + String(ch + 1) +
+                  ",\"locked\":" + String(locked ? "true" : "false") +
+                  ",\"remaining_ms\":" + String(remMs) +
+                  ",\"message\":\"" + rejectReason + "\"}";
+    server.send(423, "application/json; charset=utf-8", json);
+  } else {
+    String resp = "<html><head><meta charset='utf-8'><meta http-equiv='refresh' content='2;url=/'></head>"
+                  "<body style='background:#0f172a;color:#fca5a5;font-family:sans-serif;text-align:center;padding:3rem;'>"
+                  "<h2>操作鎖定 / 無法觸發</h2><p>" + rejectReason + "</p>"
+                  "<p><a href='/' style='color:#38bdf8;'>返回控制頁</a></p></body></html>";
+    server.send(423, "text/html; charset=utf-8", resp);
+  }
 }
 
 void handleStatusJson() {
+  updateRelays();
+
   String json = "{";
   json += "\"chip_id\":\"" + chipId + "\",";
+  json += "\"mode\":\"BUTTON\",";
+  json += "\"default_level\":\"" + String(DEFAULT_RELAY_LEVEL == HIGH ? "HIGH" : "LOW") + "\",";
+  json += "\"pulse_ms\":" + String(RELAY_PULSE_DURATION_MS) + ",";
+  json += "\"interlock_ms\":" + String(INTERLOCK_LOCK_MS) + ",";
   json += "\"wifi_status\":\"" + String(WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED") + "\",";
   json += "\"local_ip\":\"" + WiFi.localIP().toString() + "\",";
   json += "\"ap_ip\":\"" + WiFi.softAPIP().toString() + "\",";
   json += "\"mqtt_connected\":" + String(mqttClient.connected() ? "true" : "false") + ",";
   json += "\"relays\":[";
   for (int i = 0; i < 4; i++) {
+    bool pulsing = relayPulsing[i];
+    bool locked = !pulsing && isChannelLocked(i);
+    unsigned long pulseRem = getRemainingPulseMs(i);
+    unsigned long lockRem = getRemainingLockMs(i);
     json += "{\"channel\":" + String(i + 1) + ",";
     json += "\"pin\":" + String(RELAY_PINS[i]) + ",";
-    json += "\"state\":\"" + String(relayStates[i] == HIGH ? "ON" : "OFF") + "\"}";
+    json += "\"name\":\"" + String(RELAY_NAMES[i]) + "\",";
+    json += "\"role\":\"" + String(RELAY_ROLES[i]) + "\",";
+    json += "\"level\":\"" + String(relayStates[i] == HIGH ? "HIGH" : "LOW") + "\",";
+    json += "\"state\":\"" + String(relayStates[i] == RELAY_ACTIVE_LEVEL ? "ACTIVE" : "IDLE") + "\",";
+    json += "\"pulsing\":" + String(pulsing ? "true" : "false") + ",";
+    json += "\"pulse_remaining_ms\":" + String(pulseRem) + ",";
+    json += "\"locked\":" + String(locked ? "true" : "false") + ",";
+    json += "\"lock_remaining_ms\":" + String(lockRem) + "}";
     if (i < 3) json += ",";
   }
   json += "]}";
@@ -323,18 +626,16 @@ void setupWiFi() {
 
   // 3. 判斷連線結果
   if (connected) {
-    // STA 連線成功
     isApModeActive = false;
     Serial.println("[WIFI] Status: STA Connected");
     Serial.printf("[WIFI] Station IP: %s\n", WiFi.localIP().toString().c_str());
     Serial.printf("[WIFI] Gateway:    %s\n", WiFi.gatewayIP().toString().c_str());
     Serial.printf("[WIFI] RSSI:       %d dBm\n", WiFi.RSSI());
   } else {
-    // STA 連線未成功 -> 開啟 AP 模式供使用者設定新的 SSID / Password
     Serial.println("[WIFI] Status: STA Connect Failed!");
     Serial.println("[WIFI] Switching to AP Mode for configuration...");
     connected_credential_index = -1;
-    WiFi.mode(WIFI_AP_STA); // AP_STA 讓後台仍可嘗試連線，同時 AP 正常工作
+    WiFi.mode(WIFI_AP_STA);
     WiFi.softAP(AP_SSID, AP_PASSWORD);
     isApModeActive = true;
 
@@ -356,7 +657,6 @@ void keepWiFiConnected() {
     Serial.println("[WIFI] STA disconnected. Attempting background reconnect...");
 
     if (!isApModeActive) {
-      // 斷線且未開 AP 時，開啟 AP 供備援
       Serial.println("[WIFI] Enabling fallback AP mode...");
       WiFi.mode(WIFI_AP_STA);
       WiFi.softAP(AP_SSID, AP_PASSWORD);
@@ -376,50 +676,75 @@ void keepWiFiConnected() {
 }
 
 // ===========================
-// Home Assistant (MQTT Discovery)
+// Home Assistant (MQTT Discovery - Button 模式)
 // ===========================
 void setupMqtt() {
   mqttClient.setServer(MQTT_BROKER_HOST, MQTT_BROKER_PORT);
   mqttClient.setCallback(mqttCallback);
-  mqttClient.setBufferSize(768);
+  mqttClient.setBufferSize(1024);
   Serial.printf("[MQTT] Configured Broker: %s:%d (Client ID: %s)\n",
                 MQTT_BROKER_HOST, MQTT_BROKER_PORT, mqttClientId.c_str());
 }
 
 void publishHaDiscovery() {
-  // 自動探索設定 (Home Assistant MQTT Switch Discovery)
-  for (int i = 0; i < 4; i++) {
-    char configTopic[128];
-    char payload[512];
-    snprintf(configTopic, sizeof(configTopic), "homeassistant/switch/%s_relay%d/config", chipId.c_str(), i + 1);
+  char lwtTopic[64];
+  snprintf(lwtTopic, sizeof(lwtTopic), "homeassistant/button/%s/status", chipId.c_str());
+  mqttClient.publish(lwtTopic, "online", true);
 
-    char stateTopic[64];
+  const char* haNames[4] = {
+    "捲門上升 (GPIO 5)",
+    "ESP8266 Relay 2 (GPIO 4)",
+    "捲門下降 (GPIO 12)",
+    "ESP8266 Relay 4 (GPIO 13)"
+  };
+  const char* haIcons[4] = {
+    "mdi:arrow-up-bold-box",
+    "mdi:gesture-tap-button",
+    "mdi:arrow-down-bold-box",
+    "mdi:gesture-tap-button"
+  };
+
+  for (int i = 0; i < 4; i++) {
+    // 清除舊版 switch discovery 設定，避免 HA 保留舊開關實體
+    char oldSwitchConfigTopic[96];
+    snprintf(oldSwitchConfigTopic, sizeof(oldSwitchConfigTopic), "homeassistant/switch/%s_relay%d/config", chipId.c_str(), i + 1);
+    mqttClient.publish(oldSwitchConfigTopic, "", true);
+
+    char configTopic[96];
+    char payload[768];
+    snprintf(configTopic, sizeof(configTopic), "homeassistant/button/%s_relay%d/config", chipId.c_str(), i + 1);
+
     char cmdTopic[64];
-    snprintf(stateTopic, sizeof(stateTopic), "homeassistant/switch/%s/relay%d/state", chipId.c_str(), i + 1);
-    snprintf(cmdTopic, sizeof(cmdTopic), "homeassistant/switch/%s/relay%d/set", chipId.c_str(), i + 1);
+    char availTopic[64];
+    snprintf(cmdTopic, sizeof(cmdTopic), "homeassistant/button/%s/relay%d/press", chipId.c_str(), i + 1);
+    snprintf(availTopic, sizeof(availTopic), "homeassistant/button/%s/relay%d/availability", chipId.c_str(), i + 1);
 
     snprintf(payload, sizeof(payload),
              "{"
-             "\"name\":\"ESP8266 Relay %d\","
+             "\"name\":\"%s\","
              "\"unique_id\":\"%s_relay_%d\","
-             "\"state_topic\":\"%s\","
              "\"command_topic\":\"%s\","
-             "\"payload_on\":\"ON\","
-             "\"payload_off\":\"OFF\","
+             "\"payload_press\":\"PRESS\","
+             "\"icon\":\"%s\","
+             "\"availability\":["
+               "{\"topic\":\"%s\"},"
+               "{\"topic\":\"%s\"}"
+             "],"
+             "\"availability_mode\":\"all\","
              "\"device\":{"
                "\"identifiers\":[\"%s\"],"
                "\"name\":\"ESP8266 4-Relay Controller\","
-               "\"model\":\"ESP8266 Relay\","
+               "\"model\":\"ESP8266 Relay (Button/Shutter)\","
                "\"manufacturer\":\"DIY\""
              "}"
              "}",
-             i + 1, chipId.c_str(), i + 1, stateTopic, cmdTopic, chipId.c_str());
+             haNames[i], chipId.c_str(), i + 1, cmdTopic, haIcons[i], lwtTopic, availTopic, chipId.c_str());
 
     bool ok = mqttClient.publish(configTopic, payload, true);
-    Serial.printf("[HA-Discovery] Relay %d discovery config published (%s)\n", i + 1, ok ? "OK" : "FAILED");
+    Serial.printf("[HA-Discovery] Relay %d button discovery published (%s)\n", i + 1, ok ? "OK" : "FAILED");
 
-    // 發布當前初始狀態
-    mqttClient.publish(stateTopic, relayStates[i] == HIGH ? "ON" : "OFF", true);
+    publishRelayAvailabilityMqtt(i, !isChannelLocked(i));
+    publishRelayStateMqtt(i);
   }
 }
 
@@ -431,15 +756,16 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
 
   Serial.printf("[MQTT] Message received on [%s]: %s\n", topic, message);
 
-  // 解析指令: homeassistant/switch/<chipId>/relay<1~4>/set
   String topStr = String(topic);
   for (int i = 0; i < 4; i++) {
-    String targetCmd = "homeassistant/switch/" + chipId + "/relay" + String(i + 1) + "/set";
+    String targetCmd = "homeassistant/button/" + chipId + "/relay" + String(i + 1) + "/press";
     if (topStr == targetCmd) {
-      if (strcasecmp(message, "ON") == 0 || strcmp(message, "1") == 0) {
-        setRelayState(i, HIGH, "MQTT_HA");
-      } else if (strcasecmp(message, "OFF") == 0 || strcmp(message, "0") == 0) {
-        setRelayState(i, LOW, "MQTT_HA");
+      if (strcasecmp(message, "PRESS") == 0 || strcasecmp(message, "ON") == 0 ||
+          strcasecmp(message, "TRIGGER") == 0 || strcmp(message, "1") == 0) {
+        String reason;
+        if (!triggerRelayButton(i, "MQTT_HA", &reason)) {
+          Serial.printf("[MQTT] Trigger rejected for Relay %d: %s\n", i + 1, reason.c_str());
+        }
       }
       break;
     }
@@ -450,31 +776,32 @@ void reconnectMqtt() {
   if (WiFi.status() != WL_CONNECTED) return;
 
   unsigned long now = millis();
-  if (now - lastMqttRetryMs < 10000) return; // 10秒重試一次
+  if (now - lastMqttRetryMs < 10000) return;
   lastMqttRetryMs = now;
 
   Serial.printf("[MQTT] Attempting connection to %s:%d as '%s'...\n",
                 MQTT_BROKER_HOST, MQTT_BROKER_PORT, mqttClientId.c_str());
 
+  char lwtTopic[64];
+  snprintf(lwtTopic, sizeof(lwtTopic), "homeassistant/button/%s/status", chipId.c_str());
+
   bool connected = false;
   if (strlen(MQTT_USER) > 0) {
-    connected = mqttClient.connect(mqttClientId.c_str(), MQTT_USER, MQTT_PASSWORD);
+    connected = mqttClient.connect(mqttClientId.c_str(), MQTT_USER, MQTT_PASSWORD, lwtTopic, 0, true, "offline");
   } else {
-    connected = mqttClient.connect(mqttClientId.c_str());
+    connected = mqttClient.connect(mqttClientId.c_str(), lwtTopic, 0, true, "offline");
   }
 
   if (connected) {
     Serial.println("[MQTT] Connected successfully to MQTT Broker!");
 
-    // 訂閱所有 Relay 控制 Topic
     for (int i = 0; i < 4; i++) {
       char cmdTopic[64];
-      snprintf(cmdTopic, sizeof(cmdTopic), "homeassistant/switch/%s/relay%d/set", chipId.c_str(), i + 1);
+      snprintf(cmdTopic, sizeof(cmdTopic), "homeassistant/button/%s/relay%d/press", chipId.c_str(), i + 1);
       mqttClient.subscribe(cmdTopic);
       Serial.printf("[MQTT] Subscribed: %s\n", cmdTopic);
     }
 
-    // 發布 Home Assistant 自動探索 (Discovery)
     publishHaDiscovery();
   } else {
     Serial.printf("[MQTT] Connect failed, rc=%d. Will retry in 10s.\n", mqttClient.state());
@@ -485,24 +812,35 @@ void reconnectMqtt() {
 // Serial 互動與 Debug 指令
 // ===========================
 void printSerialStatus() {
+  updateRelays();
   Serial.println("\n---------- SYSTEM STATUS ----------");
-  Serial.printf("WiFi Mode:   %s\n", (WiFi.getMode() == WIFI_STA) ? "STA" : (WiFi.getMode() == WIFI_AP) ? "AP" : "AP+STA");
-  Serial.printf("WiFi Status: %s\n", (WiFi.status() == WL_CONNECTED) ? "CONNECTED" : "DISCONNECTED");
+  Serial.printf("WiFi Mode:     %s\n", (WiFi.getMode() == WIFI_STA) ? "STA" : (WiFi.getMode() == WIFI_AP) ? "AP" : "AP+STA");
+  Serial.printf("WiFi Status:   %s\n", (WiFi.status() == WL_CONNECTED) ? "CONNECTED" : "DISCONNECTED");
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.printf("SSID:        %s\n", WiFi.SSID().c_str());
-    Serial.printf("STA IP:      %s\n", WiFi.localIP().toString().c_str());
-    Serial.printf("Signal RSSI: %d dBm\n", WiFi.RSSI());
+    Serial.printf("SSID:          %s\n", WiFi.SSID().c_str());
+    Serial.printf("STA IP:        %s\n", WiFi.localIP().toString().c_str());
+    Serial.printf("Signal RSSI:   %d dBm\n", WiFi.RSSI());
   }
   if (isApModeActive) {
-    Serial.printf("AP SSID:     %s\n", AP_SSID);
-    Serial.printf("AP IP:       %s\n", WiFi.softAPIP().toString().c_str());
+    Serial.printf("AP SSID:       %s\n", AP_SSID);
+    Serial.printf("AP IP:         %s\n", WiFi.softAPIP().toString().c_str());
   }
-  Serial.printf("MQTT Status: %s\n", mqttClient.connected() ? "CONNECTED" : "DISCONNECTED");
+  Serial.printf("MQTT Status:   %s\n", mqttClient.connected() ? "CONNECTED" : "DISCONNECTED");
+  Serial.printf("Relay Mode:    BUTTON (Pulse: %lu ms, GPIO 5/12 Interlock: %lu ms)\n",
+                RELAY_PULSE_DURATION_MS, INTERLOCK_LOCK_MS);
+  Serial.printf("Default Level: %s (未吸磁)\n", DEFAULT_RELAY_LEVEL == HIGH ? "HIGH" : "LOW");
   Serial.println("GPIO Relays Status:");
   for (int i = 0; i < 4; i++) {
-    Serial.printf("  - %-18s: %s (Pin %d)\n", RELAY_NAMES[i], (relayStates[i] == HIGH ? "HIGH" : "LOW"), RELAY_PINS[i]);
+    bool locked = isChannelLocked(i);
+    unsigned long lockRem = getRemainingLockMs(i);
+    Serial.printf("  - %-30s: %s (Pin %d)%s%s\n",
+                  RELAY_NAMES[i],
+                  (relayStates[i] == HIGH ? "HIGH" : "LOW"),
+                  RELAY_PINS[i],
+                  relayPulsing[i] ? " [PULSING 1s]" : "",
+                  locked ? (String(" [LOCKED ") + String((lockRem + 999) / 1000) + "s]").c_str() : "");
   }
-  Serial.printf("Free Heap:   %u bytes\n", ESP.getFreeHeap());
+  Serial.printf("Free Heap:     %u bytes\n", ESP.getFreeHeap());
   Serial.println("-----------------------------------\n");
 }
 
@@ -520,23 +858,27 @@ void handleSerialInput() {
         } else if (serialBuffer == "IP") {
           Serial.printf("STA IP: %s | AP IP: %s\n", WiFi.localIP().toString().c_str(), WiFi.softAPIP().toString().c_str());
         } else if (serialBuffer.startsWith("RELAY")) {
-          // 支援指令格式: RELAY 1 ON / RELAY 2 OFF
-          int ch = serialBuffer.substring(5, 7).toInt() - 1;
+          String argPart = serialBuffer.substring(5);
+          argPart.trim();
+          int ch = argPart.toInt() - 1;
           if (ch >= 0 && ch < 4) {
-            if (serialBuffer.endsWith("ON") || serialBuffer.endsWith("1")) {
-              setRelayState(ch, HIGH, "SERIAL_CMD");
-            } else if (serialBuffer.endsWith("OFF") || serialBuffer.endsWith("0")) {
-              setRelayState(ch, LOW, "SERIAL_CMD");
+            if (argPart.endsWith("OFF") || argPart.endsWith(" 0")) {
+              Serial.println("[GPIO] Button mode auto-returns to HIGH after 1s; OFF command is ignored.");
+            } else {
+              String reason;
+              if (!triggerRelayButton(ch, "SERIAL_CMD", &reason)) {
+                Serial.printf("[SERIAL] Trigger rejected: %s\n", reason.c_str());
+              }
             }
           } else {
             Serial.println("Invalid relay number (1-4).");
           }
         } else if (serialBuffer == "HELP") {
           Serial.println("Commands:");
-          Serial.println("  STATUS        - Print WiFi, IP, and Relay status");
-          Serial.println("  IP            - Print current IP addresses");
-          Serial.println("  RELAY <1-4> <ON/OFF> - Toggle relay state");
-          Serial.println("  HELP          - Display this help message");
+          Serial.println("  STATUS               - Print WiFi, IP, and Relay status");
+          Serial.println("  IP                   - Print current IP addresses");
+          Serial.println("  RELAY <1-4> [PRESS]  - Trigger 1s LOW pulse (GPIO 5/12 have 10s interlock)");
+          Serial.println("  HELP                 - Display this help message");
         } else {
           Serial.printf("Unknown command: %s (Type 'HELP' for commands)\n", serialBuffer.c_str());
         }
@@ -554,19 +896,29 @@ void handleSerialInput() {
 // Arduino 主程式 (setup & loop)
 // ===========================
 void setup() {
+  // 1. 最優先初始化 GPIO (5, 4, 12, 13)，先寫入預設高電位(未吸磁)再設為 OUTPUT
+  for (int i = 0; i < 4; i++) {
+    digitalWrite(RELAY_PINS[i], DEFAULT_RELAY_LEVEL);
+    pinMode(RELAY_PINS[i], OUTPUT);
+    relayStates[i] = DEFAULT_RELAY_LEVEL;
+    relayPulsing[i] = false;
+    relayPulseStartMs[i] = 0;
+    relayLocked[i] = false;
+    relayLockStartMs[i] = 0;
+  }
+
   Serial.begin(115200);
   delay(200);
   Serial.println("\n\n==========================================");
   Serial.println("   ESP8266 4-Relay Controller Booting...   ");
   Serial.println("==========================================");
 
-  // 1. 初始化 GPIO (5, 4, 12, 13) 設為 OUTPUT，預設低電位
-  Serial.println("[GPIO] Initializing relay pins (5, 4, 12, 13)...");
+  Serial.printf("[GPIO] Initializing relay pins (5, 4, 12, 13) to %s (未吸磁)...\n",
+                DEFAULT_RELAY_LEVEL == HIGH ? "HIGH" : "LOW");
   for (int i = 0; i < 4; i++) {
-    pinMode(RELAY_PINS[i], OUTPUT);
-    digitalWrite(RELAY_PINS[i], LOW);
-    relayStates[i] = LOW;
-    Serial.printf("[GPIO] %s initialized to OUTPUT, Level: LOW\n", RELAY_NAMES[i]);
+    Serial.printf("[GPIO] %s initialized to OUTPUT, Level: %s\n",
+                  RELAY_NAMES[i],
+                  DEFAULT_RELAY_LEVEL == HIGH ? "HIGH" : "LOW");
   }
 
   // 讀取 EEPROM 自訂 WiFi
@@ -598,13 +950,10 @@ void setup() {
 }
 
 void loop() {
-  // 1. 維護 STA 連線
+  updateRelays();
   keepWiFiConnected();
-
-  // 2. 處理 HTTP 請求
   server.handleClient();
 
-  // 3. 維護 MQTT 連線與訊息收發 (供 Home Assistant 控制)
   if (WiFi.status() == WL_CONNECTED) {
     if (!mqttClient.connected()) {
       reconnectMqtt();
@@ -613,8 +962,6 @@ void loop() {
     }
   }
 
-  // 4. 監聽 Serial 指令
   handleSerialInput();
-
   delay(1);
 }
