@@ -21,13 +21,14 @@ Home Assistant 端**不需要**任何 button 實體、automation 或 script；
 | 硬體二次確認 | `getInterlockPartner()` | 對側仍吸磁時中止本次觸發 |
 | MQTT Discovery | `publishHaDiscovery()` | 自動建立 4 個 `button` 實體，用 `availability` 即時反映鎖定狀態 |
 | 舊版清理 | `publishHaDiscovery()` | 開機清掉舊 `homeassistant/switch/DE9950_relayN/config` discovery，避免殘留開關實體 |
+| MQTT 設定 | 網頁主頁 | 可修改 Broker 位址、連接埠、帳號與密碼；設定儲存於 EEPROM，密碼留空會保留原設定，亦可勾選清除 |
 
 GPIO 對應：
 
 | 通道 | GPIO | 角色 | HA 按鈕名稱 |
 |---|---|---|---|
 | 1 | 5 | 捲門上升（開啟） | 捲門上升 (GPIO 5) |
-| 2 | 4 | 一般 | ESP8266 Relay 2 (GPIO 4) |
+| 2 | 4 | 一般 | 停止 |
 | 3 | 12 | 捲門下降（關閉） | 捲門下降 (GPIO 12) |
 | 4 | 13 | 一般 | ESP8266 Relay 4 (GPIO 13) |
 
