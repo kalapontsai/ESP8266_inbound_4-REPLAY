@@ -44,11 +44,11 @@ const unsigned long INTERLOCK_LOCK_MS = 10000;      // 鐵捲門互斥鎖定時�
 const int RELAY_PINS[4] = {5, 4, 12, 13};
 const char* RELAY_NAMES[4] = {
   "Relay 1 (GPIO 5 - 上升/開啟)",
-  "Relay 2 (GPIO 4)",
+  "Relay 2 (GPIO 4 - 停止)",
   "Relay 3 (GPIO 12 - 下降/關閉)",
   "Relay 4 (GPIO 13)"
 };
-const char* RELAY_ROLES[4] = {"SHUTTER_UP", "GENERAL", "SHUTTER_DOWN", "GENERAL"};
+const char* RELAY_ROLES[4] = {"SHUTTER_UP", "STOP", "SHUTTER_DOWN", "GENERAL"};
 const int SHUTTER_UP_CH = 0;   // GPIO 5 (上升/開啟)
 const int SHUTTER_DOWN_CH = 2; // GPIO 12 (下降/關閉)
 
@@ -59,17 +59,27 @@ bool relayLocked[4] = {false, false, false, false};
 unsigned long relayLockStartMs[4] = {0, 0, 0, 0};
 
 // ===========================
-// EEPROM 儲存自訂 WiFi 結構
+// EEPROM 儲存 WiFi 與 MQTT 設定
 // ===========================
-#define EEPROM_SIZE 256
+#define EEPROM_SIZE 512
 #define EEPROM_MAGIC 0x55AA
+#define MQTT_SETTINGS_MAGIC 0x4D51
 struct ConfigData {
   uint16_t magic;
   char ssid[32];
   char password[64];
 };
 
+struct MqttConfigData {
+  uint16_t magic;
+  char host[64];
+  uint16_t port;
+  char username[32];
+  char password[64];
+};
+
 ConfigData customConfig;
+MqttConfigData mqttConfig;
 
 // ===========================
 // 連線與狀態控制參數
@@ -114,6 +124,7 @@ void publishRelayAvailabilityMqtt(int ch, bool available);
 void printSerialStatus();
 void handleRoot();
 void handleSaveConfig();
+void handleSaveMqttConfig();
 void handleRelayControl();
 void handleStatusJson();
 void setupWiFi();
@@ -123,6 +134,22 @@ void reconnectMqtt();
 void mqttCallback(char* topic, byte* payload, unsigned int length);
 void publishHaDiscovery();
 
+String htmlEscape(const String& value) {
+  String escaped;
+  escaped.reserve(value.length());
+  for (size_t i = 0; i < value.length(); i++) {
+    switch (value[i]) {
+      case '&': escaped += "&amp;"; break;
+      case '<': escaped += "&lt;"; break;
+      case '>': escaped += "&gt;"; break;
+      case '"': escaped += "&quot;"; break;
+      case '\'': escaped += "&#39;"; break;
+      default: escaped += value[i]; break;
+    }
+  }
+  return escaped;
+}
+
 // ===========================
 // EEPROM 讀寫
 // ===========================
@@ -131,6 +158,23 @@ void loadConfigFromEEPROM() {
   EEPROM.get(0, customConfig);
   if (customConfig.magic != EEPROM_MAGIC) {
     memset(&customConfig, 0, sizeof(customConfig));
+  }
+
+  memset(&mqttConfig, 0, sizeof(mqttConfig));
+  strncpy(mqttConfig.host, MQTT_BROKER_HOST, sizeof(mqttConfig.host) - 1);
+  mqttConfig.port = MQTT_BROKER_PORT;
+  strncpy(mqttConfig.username, MQTT_USER, sizeof(mqttConfig.username) - 1);
+  strncpy(mqttConfig.password, MQTT_PASSWORD, sizeof(mqttConfig.password) - 1);
+
+  MqttConfigData savedMqttConfig;
+  EEPROM.get(sizeof(ConfigData), savedMqttConfig);
+  if (savedMqttConfig.magic == MQTT_SETTINGS_MAGIC &&
+      savedMqttConfig.host[0] != '\0' &&
+      memchr(savedMqttConfig.host, '\0', sizeof(savedMqttConfig.host)) != nullptr &&
+      memchr(savedMqttConfig.username, '\0', sizeof(savedMqttConfig.username)) != nullptr &&
+      memchr(savedMqttConfig.password, '\0', sizeof(savedMqttConfig.password)) != nullptr &&
+      savedMqttConfig.port != 0) {
+    mqttConfig = savedMqttConfig;
   }
 }
 
@@ -314,7 +358,7 @@ const char PAGE_HEADER[] PROGMEM =
 
 const char PAGE_SCRIPT[] PROGMEM =
     "<script>"
-    "const labels=['上升 (開啟)','觸發 (1s)','下降 (關閉)','觸發 (1s)'];"
+    "const labels=['上升 (開門)','停止','下降 (關門)','保留'];"
     "function showMsg(txt,ok){"
       "const m=document.getElementById('msg');"
       "m.textContent=txt;m.className='msg '+(ok?'msg-ok':'msg-err');"
@@ -370,7 +414,7 @@ void handleRoot() {
   html += "<div id='msg' class='msg'></div>";
   html += "<div class='grid'>";
 
-  const char* btnLabels[4] = {"上升 (開啟)", "觸發 (1s)", "下降 (關閉)", "觸發 (1s)"};
+  const char* btnLabels[4] = {"上升 (開門)", "停止", "下降 (關門)", "保留"};
   for (int i = 0; i < 4; i++) {
     bool pulsing = relayPulsing[i];
     bool locked = !pulsing && isChannelLocked(i);
@@ -433,6 +477,22 @@ void handleRoot() {
   html += "<p style='font-size:0.75rem;color:#64748b;margin-top:0.5rem;'>* 儲存後將存入 EEPROM，並自動嘗試重連至此熱點。</p>";
   html += "</div>";
 
+  html += "<div class='card'><h2>MQTT 伺服器登入設定</h2>";
+  html += "<form method='POST' action='/save-mqtt'>";
+  html += "<label class='label'>伺服器位址</label>";
+  html += "<input type='text' name='host' maxlength='63' value='" + htmlEscape(String(mqttConfig.host)) + "' required>";
+  html += "<label class='label'>連接埠</label>";
+  html += "<input type='number' name='port' min='1' max='65535' value='" + String(static_cast<unsigned int>(mqttConfig.port)) + "' required>";
+  html += "<label class='label'>登入帳號（留空表示不使用帳號驗證）</label>";
+  html += "<input type='text' name='username' maxlength='31' value='" + htmlEscape(String(mqttConfig.username)) + "'>";
+  html += "<label class='label'>登入密碼</label>";
+  html += "<input type='password' name='password' maxlength='63' placeholder='留空則保留目前密碼'>";
+  html += "<label style='font-size:0.8rem;color:#94a3b8;'><input type='checkbox' name='clear_password' value='1' style='width:auto;margin-right:.4rem;'>清除已儲存的密碼</label>";
+  html += "<button type='submit' class='btn btn-primary'>儲存 MQTT 設定並重新連線</button>";
+  html += "</form>";
+  html += "<p style='font-size:0.75rem;color:#64748b;margin-top:0.5rem;'>設定會存入 EEPROM，儲存後立即套用並重新連線。</p>";
+  html += "</div>";
+
   html += "</div>";
   html += FPSTR(PAGE_SCRIPT);
   server.send(200, "text/html; charset=utf-8", html);
@@ -459,6 +519,73 @@ void handleSaveConfig() {
     }
   }
   server.send(400, "text/plain", "Bad Request: SSID is missing");
+}
+
+void handleSaveMqttConfig() {
+  if (!server.hasArg("host") || !server.hasArg("port") ||
+      !server.hasArg("username") || !server.hasArg("password")) {
+    server.send(400, "text/plain; charset=utf-8", "缺少 MQTT 設定欄位");
+    return;
+  }
+
+  String host = server.arg("host");
+  String portText = server.arg("port");
+  String username = server.arg("username");
+  String password = server.arg("password");
+  host.trim();
+  portText.trim();
+
+  bool validPortText = portText.length() > 0;
+  for (size_t i = 0; i < portText.length(); i++) {
+    if (!isDigit(portText[i])) {
+      validPortText = false;
+      break;
+    }
+  }
+  long port = validPortText ? portText.toInt() : 0;
+
+  if (host.length() == 0 || host.length() >= sizeof(mqttConfig.host) ||
+      username.length() >= sizeof(mqttConfig.username) ||
+      password.length() >= sizeof(mqttConfig.password) ||
+      port < 1 || port > 65535) {
+    server.send(400, "text/plain; charset=utf-8", "MQTT 設定無效，請檢查主機、連接埠及欄位長度");
+    return;
+  }
+
+  MqttConfigData previousConfig = mqttConfig;
+  mqttConfig.magic = MQTT_SETTINGS_MAGIC;
+  strncpy(mqttConfig.host, host.c_str(), sizeof(mqttConfig.host) - 1);
+  mqttConfig.host[sizeof(mqttConfig.host) - 1] = '\0';
+  mqttConfig.port = static_cast<uint16_t>(port);
+  strncpy(mqttConfig.username, username.c_str(), sizeof(mqttConfig.username) - 1);
+  mqttConfig.username[sizeof(mqttConfig.username) - 1] = '\0';
+
+  if (server.hasArg("clear_password")) {
+    mqttConfig.password[0] = '\0';
+  } else if (password.length() > 0) {
+    strncpy(mqttConfig.password, password.c_str(), sizeof(mqttConfig.password) - 1);
+    mqttConfig.password[sizeof(mqttConfig.password) - 1] = '\0';
+  }
+
+  EEPROM.put(sizeof(ConfigData), mqttConfig);
+  if (!EEPROM.commit()) {
+    mqttConfig = previousConfig;
+    EEPROM.put(sizeof(ConfigData), previousConfig);
+    server.send(500, "text/plain; charset=utf-8", "無法將 MQTT 設定儲存至 EEPROM");
+    return;
+  }
+
+  mqttClient.disconnect();
+  mqttClient.setServer(mqttConfig.host, mqttConfig.port);
+  lastMqttRetryMs = millis() - 10000;
+
+  server.send(200, "text/html; charset=utf-8",
+              "<html><head><meta charset='utf-8'><meta http-equiv='refresh' content='5;url=/'></head>"
+              "<body style='background:#0f172a;color:#fff;font-family:sans-serif;text-align:center;padding:3rem;'>"
+              "<h2>MQTT 設定已儲存</h2><p>設定已套用，裝置正在重新連線。</p>"
+              "<p>5 秒後自動返回主頁...</p></body></html>");
+  Serial.printf("[MQTT] Settings saved for broker %s:%u\n",
+                mqttConfig.host, static_cast<unsigned int>(mqttConfig.port));
 }
 
 void handleRelayControl() {
@@ -679,11 +806,11 @@ void keepWiFiConnected() {
 // Home Assistant (MQTT Discovery - Button 模式)
 // ===========================
 void setupMqtt() {
-  mqttClient.setServer(MQTT_BROKER_HOST, MQTT_BROKER_PORT);
+  mqttClient.setServer(mqttConfig.host, mqttConfig.port);
   mqttClient.setCallback(mqttCallback);
   mqttClient.setBufferSize(1024);
   Serial.printf("[MQTT] Configured Broker: %s:%d (Client ID: %s)\n",
-                MQTT_BROKER_HOST, MQTT_BROKER_PORT, mqttClientId.c_str());
+                mqttConfig.host, mqttConfig.port, mqttClientId.c_str());
 }
 
 void publishHaDiscovery() {
@@ -693,7 +820,7 @@ void publishHaDiscovery() {
 
   const char* haNames[4] = {
     "捲門上升 (GPIO 5)",
-    "ESP8266 Relay 2 (GPIO 4)",
+    "停止",
     "捲門下降 (GPIO 12)",
     "ESP8266 Relay 4 (GPIO 13)"
   };
@@ -779,15 +906,15 @@ void reconnectMqtt() {
   if (now - lastMqttRetryMs < 10000) return;
   lastMqttRetryMs = now;
 
-  Serial.printf("[MQTT] Attempting connection to %s:%d as '%s'...\n",
-                MQTT_BROKER_HOST, MQTT_BROKER_PORT, mqttClientId.c_str());
+  Serial.printf("[MQTT] Attempting connection to %s:%u as '%s'...\n",
+                mqttConfig.host, static_cast<unsigned int>(mqttConfig.port), mqttClientId.c_str());
 
   char lwtTopic[64];
   snprintf(lwtTopic, sizeof(lwtTopic), "homeassistant/button/%s/status", chipId.c_str());
 
   bool connected = false;
-  if (strlen(MQTT_USER) > 0) {
-    connected = mqttClient.connect(mqttClientId.c_str(), MQTT_USER, MQTT_PASSWORD, lwtTopic, 0, true, "offline");
+  if (strlen(mqttConfig.username) > 0) {
+    connected = mqttClient.connect(mqttClientId.c_str(), mqttConfig.username, mqttConfig.password, lwtTopic, 0, true, "offline");
   } else {
     connected = mqttClient.connect(mqttClientId.c_str(), lwtTopic, 0, true, "offline");
   }
@@ -937,6 +1064,7 @@ void setup() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/relay", HTTP_GET, handleRelayControl);
   server.on("/save", HTTP_POST, handleSaveConfig);
+  server.on("/save-mqtt", HTTP_POST, handleSaveMqttConfig);
   server.on("/status", HTTP_GET, handleStatusJson);
   server.onNotFound(handleRoot);
   server.begin();
